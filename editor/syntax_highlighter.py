@@ -1,10 +1,13 @@
 """Syntax highlighting configurations and styles for SmartIDE."""
-from typing import Dict, Any
-from PySide6.QtGui import QColor, QFont, QSyntaxHighlighter, QTextCharFormat
+
+from __future__ import annotations
+
+from typing import Any
 from PySide6.QtCore import QRegularExpression
+from PySide6.QtGui import QColor, QFont, QSyntaxHighlighter, QTextCharFormat
 
 try:
-    from PyQt6.Qsci import QsciScintilla, QsciLexerPython
+    from PyQt6.Qsci import QsciLexerPython
     from PyQt6.QtGui import QColor as PQColor, QFont as PQFont
     HAS_QSCI = True
 except ImportError:
@@ -22,10 +25,14 @@ DARK_THEME_COLORS = {
     "indent_guide": "#404040",
     "comment": "#6a9955",
     "keyword": "#569cd6",
+    "control": "#c586c0",
     "string": "#ce9178",
     "number": "#b5cea8",
     "function": "#dcdcaa",
+    "func_call": "#f2cc60",
     "class_name": "#4ec9b0",
+    "builtin": "#3dc9b0",
+    "self_cls": "#9cdcfe",
     "operator": "#d4d4d4",
     "decorator": "#c586c0",
     "unclosed_string": "#e06c75",
@@ -33,14 +40,13 @@ DARK_THEME_COLORS = {
 
 
 def configure_qsci_python_lexer(lexer: Any) -> None:
-    """Configure QsciLexerPython with the professional dark theme."""
+    """Configure QsciLexerPython with distinct colors for functions, classes, and comments."""
     if not HAS_QSCI or not isinstance(lexer, QsciLexerPython):
         return
 
     code_font = PQFont("Consolas", 11)
     code_font.setFixedPitch(True)
     lexer.setFont(code_font)
-
     lexer.setDefaultPaper(PQColor(DARK_THEME_COLORS["background"]))
     lexer.setDefaultColor(PQColor(DARK_THEME_COLORS["foreground"]))
 
@@ -59,7 +65,7 @@ def configure_qsci_python_lexer(lexer: Any) -> None:
         QsciLexerPython.TripleSingleQuotedFString: (DARK_THEME_COLORS["string"], False, False),
         QsciLexerPython.TripleDoubleQuotedFString: (DARK_THEME_COLORS["string"], False, False),
         QsciLexerPython.ClassName: (DARK_THEME_COLORS["class_name"], True, False),
-        QsciLexerPython.FunctionMethodName: (DARK_THEME_COLORS["function"], False, False),
+        QsciLexerPython.FunctionMethodName: (DARK_THEME_COLORS["function"], True, False),
         QsciLexerPython.Operator: (DARK_THEME_COLORS["operator"], False, False),
         QsciLexerPython.Identifier: (DARK_THEME_COLORS["foreground"], False, False),
         QsciLexerPython.UnclosedString: (DARK_THEME_COLORS["unclosed_string"], False, False),
@@ -77,71 +83,81 @@ def configure_qsci_python_lexer(lexer: Any) -> None:
 
 
 class PythonSyntaxHighlighter(QSyntaxHighlighter):
-    """Native PySide6 syntax highlighter for Python code (fallback & hybrid support)."""
+    """Native PySide6 syntax highlighter with distinct colors for functions, calls, classes & comments."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._highlighting_rules = []
 
-        keyword_format = QTextCharFormat()
-        keyword_format.setForeground(QColor(DARK_THEME_COLORS["keyword"]))
-        keyword_format.setFontWeight(QFont.Weight.Bold)
+        def _fmt(color: str, bold: bool = False, italic: bool = False) -> QTextCharFormat:
+            f = QTextCharFormat()
+            f.setForeground(QColor(color))
+            if bold:
+                f.setFontWeight(QFont.Weight.Bold)
+            if italic:
+                f.setFontItalic(True)
+            return f
 
+        # 1. Function calls (painted before keywords/defs so defs & keywords override)
+        call_fmt = _fmt(DARK_THEME_COLORS["func_call"])
+        self._highlighting_rules.append((QRegularExpression(r"\b([A-Za-z_][A-Za-z_0-9]*)\s*(?=\()"), call_fmt, 1))
+
+        # 2. Declaration & logic keywords (blue bold)
+        kw_fmt = _fmt(DARK_THEME_COLORS["keyword"], bold=True)
         keywords = [
-            r"\band\b", r"\bas\b", r"\bassert\b", r"\bbreak\b", r"\bclass\b",
-            r"\bcontinue\b", r"\bdef\b", r"\bdel\b", r"\belif\b", r"\belse\b",
-            r"\bexcept\b", r"\bfinally\b", r"\bfor\b", r"\bfrom\b", r"\bglobal\b",
-            r"\bif\b", r"\bimport\b", r"\bin\b", r"\bis\b", r"\blambda\b",
-            r"\bmatch\b", r"\bcase\b",
-            r"\bnonlocal\b", r"\bnot\b", r"\bor\b", r"\bpass\b", r"\braise\b",
-            r"\breturn\b", r"\btry\b", r"\bwhile\b", r"\bwith\b", r"\byield\b",
-            r"\bTrue\b", r"\bFalse\b", r"\bNone\b", r"\basync\b", r"\bawait\b",
+            "and", "as", "assert", "class", "def", "del", "global", "in", "is",
+            "lambda", "nonlocal", "not", "or", "pass", "True", "False", "None",
+            "async", "await",
         ]
-        for pattern in keywords:
-            self._highlighting_rules.append((QRegularExpression(pattern), keyword_format))
+        for kw in keywords:
+            self._highlighting_rules.append((QRegularExpression(rf"\b{kw}\b"), kw_fmt, 0))
 
-        builtin_format = QTextCharFormat()
-        builtin_format.setForeground(QColor("#4ec9b0"))
+        # 3. Control-flow keywords (pink-purple bold)
+        ctrl_fmt = _fmt(DARK_THEME_COLORS["control"], bold=True)
+        ctrl_words = [
+            "break", "continue", "elif", "else", "except", "finally", "for", "from",
+            "if", "import", "match", "case", "raise", "return", "try", "while", "with", "yield",
+        ]
+        for cw in ctrl_words:
+            self._highlighting_rules.append((QRegularExpression(rf"\b{cw}\b"), ctrl_fmt, 0))
+
+        # 4. Built-ins (bright teal)
+        builtin_fmt = _fmt(DARK_THEME_COLORS["builtin"])
         builtins = [
-            r"\bprint\b", r"\blen\b", r"\brange\b", r"\bint\b", r"\bstr\b",
-            r"\bfloat\b", r"\blist\b", r"\bdict\b", r"\bset\b", r"\btuple\b",
-            r"\bbool\b", r"\btype\b", r"\bisinstance\b", r"\benumerate\b",
-            r"\bzip\b", r"\bopen\b", r"\bsuper\b", r"\binput\b", r"\bmap\b",
+            "print", "len", "range", "int", "str", "float", "list", "dict", "set",
+            "tuple", "bool", "type", "isinstance", "enumerate", "zip", "open",
+            "super", "input", "map", "filter", "sorted", "sum", "min", "max", "abs",
         ]
-        for pattern in builtins:
-            self._highlighting_rules.append((QRegularExpression(pattern), builtin_format))
+        for b in builtins:
+            self._highlighting_rules.append((QRegularExpression(rf"\b{b}\b"), builtin_fmt, 0))
 
-        func_format = QTextCharFormat()
-        func_format.setForeground(QColor(DARK_THEME_COLORS["function"]))
-        self._highlighting_rules.append((QRegularExpression(r"\bdef\s+([A-Za-z_0-9]+)"), func_format))
+        # 5. self / cls (cyan italic)
+        self._highlighting_rules.append((QRegularExpression(r"\b(self|cls)\b"), _fmt(DARK_THEME_COLORS["self_cls"], italic=True), 1))
 
-        class_format = QTextCharFormat()
-        class_format.setForeground(QColor(DARK_THEME_COLORS["class_name"]))
-        class_format.setFontWeight(QFont.Weight.Bold)
-        self._highlighting_rules.append((QRegularExpression(r"\bclass\s+([A-Za-z_0-9]+)"), class_format))
+        # 6. Function definitions (distinct golden bold)
+        self._highlighting_rules.append((QRegularExpression(r"\bdef\s+([A-Za-z_][A-Za-z_0-9]*)"), _fmt(DARK_THEME_COLORS["function"], bold=True), 1))
 
-        decorator_format = QTextCharFormat()
-        decorator_format.setForeground(QColor(DARK_THEME_COLORS["decorator"]))
-        self._highlighting_rules.append((QRegularExpression(r"@[A-Za-z_0-9.]+"), decorator_format))
+        # 7. Class definitions (bright teal bold)
+        self._highlighting_rules.append((QRegularExpression(r"\bclass\s+([A-Za-z_][A-Za-z_0-9]*)"), _fmt(DARK_THEME_COLORS["class_name"], bold=True), 1))
 
-        number_format = QTextCharFormat()
-        number_format.setForeground(QColor(DARK_THEME_COLORS["number"]))
-        self._highlighting_rules.append((QRegularExpression(r"\b[0-9]+(\.[0-9]+)?\b"), number_format))
+        # 8. Decorators (violet)
+        self._highlighting_rules.append((QRegularExpression(r"@[A-Za-z_0-9.]+"), _fmt(DARK_THEME_COLORS["decorator"]), 0))
 
-        self.string_format = QTextCharFormat()
-        self.string_format.setForeground(QColor(DARK_THEME_COLORS["string"]))
-        self._highlighting_rules.append((QRegularExpression(r"\"[^\"]*\""), self.string_format))
-        self._highlighting_rules.append((QRegularExpression(r"'[^']*'"), self.string_format))
+        # 9. Numbers (mint)
+        self._highlighting_rules.append((QRegularExpression(r"\b[0-9]+(\.[0-9]+)?\b"), _fmt(DARK_THEME_COLORS["number"]), 0))
 
-        self.comment_format = QTextCharFormat()
-        self.comment_format.setForeground(QColor(DARK_THEME_COLORS["comment"]))
-        self.comment_format.setFontItalic(True)
-        self._highlighting_rules.append((QRegularExpression(r"#[^\n]*"), self.comment_format))
+        # 10. Strings (peach — overrides keywords/calls inside strings)
+        self.string_format = _fmt(DARK_THEME_COLORS["string"])
+        self._highlighting_rules.append((QRegularExpression(r'"""[^"]*"""|\'\'\'[^\']*\'\'\'|"[^"\\]*(?:\\.[^"\\]*)*"|\'[^\'\\]*(?:\\.[^\'\\]*)*\''), self.string_format, 0))
+
+        # 11. Comments (italic emerald green — MUST run last to override everything)
+        self.comment_format = _fmt(DARK_THEME_COLORS["comment"], italic=True)
+        self._highlighting_rules.append((QRegularExpression(r"#[^\n]*"), self.comment_format, 0))
 
     def highlightBlock(self, text: str) -> None:
-        """Apply syntax highlighting to given block of text."""
-        for pattern, fmt in self._highlighting_rules:
-            match_iterator = pattern.globalMatch(text)
-            while match_iterator.hasNext():
-                match = match_iterator.next()
-                self.setFormat(match.capturedStart(), match.capturedLength(), fmt)
+        """Apply syntax highlighting rules in priority order."""
+        for pattern, fmt, group in self._highlighting_rules:
+            it = pattern.globalMatch(text)
+            while it.hasNext():
+                m = it.next()
+                self.setFormat(m.capturedStart(group), m.capturedLength(group), fmt)

@@ -12,6 +12,8 @@ from PySide6.QtWidgets import (
     QPushButton,
 )
 
+from explorer.file_manager import FileManager
+
 
 
 class NewFileDialog(QDialog):

@@ -322,6 +322,26 @@ QToolTip {
 """
 
 
+LIGHT_THEME_QSS = """
+QWidget { background-color: #f8fafc; color: #0f172a; font-family: "Segoe UI", sans-serif; font-size: 13px; }
+QMenuBar, QToolBar { background-color: #e2e8f0; color: #0f172a; border-bottom: 1px solid #cbd5e1; }
+QMenuBar::item:selected, QToolButton:hover { background-color: #cbd5e1; color: #0f172a; }
+QMenu { background-color: #ffffff; color: #0f172a; border: 1px solid #cbd5e1; }
+QMenu::item:selected { background-color: #0284c7; color: #ffffff; }
+QDockWidget::title { background-color: #e2e8f0; color: #334155; padding: 6px 10px; font-size: 11px; }
+QTreeView, QTreeWidget, QListWidget { background-color: #ffffff; color: #0f172a; border: 1px solid #e2e8f0; }
+QLineEdit, QPlainTextEdit, QTextEdit { background-color: #ffffff; color: #0f172a; border: 1px solid #cbd5e1; border-radius: 3px; }
+QPushButton { background-color: #0284c7; color: #ffffff; border: 1px solid #0369a1; border-radius: 4px; padding: 5px 12px; }
+QPushButton:hover { background-color: #0369a1; }
+QStatusBar { background-color: #0284c7; color: #ffffff; }
+QStatusBar QLabel { color: #ffffff; background: transparent; }
+QTabBar::tab { background-color: #e2e8f0; color: #475569; padding: 6px 14px; }
+QTabBar::tab:selected { background-color: #ffffff; color: #0f172a; border-top: 2px solid #0284c7; }
+"""
+
+VSCODE_DARK_QSS = DARK_THEME_QSS.replace("#1e1e1e", "#181818").replace("#007acc", "#3794ff")
+
+
 def apply_dark_theme(app) -> None:
     """Apply the professional dark theme stylesheet to the QApplication."""
     app.setStyleSheet(DARK_THEME_QSS)
@@ -335,7 +355,25 @@ class DarkTheme:
 
 
 class LightTheme:
-    """Fallback helper class for Light theme."""
+    """Helper class for Light theme stylesheet."""
     @staticmethod
     def get_stylesheet() -> str:
-        return DARK_THEME_QSS
+        return LIGHT_THEME_QSS
+
+
+class ThemeManager:
+    """Manages SmartIDE QSS themes (Dark Obsidian, VS Code Dark, Clean Light)."""
+
+    THEMES = {
+        "dark": ("Dark Obsidian", DARK_THEME_QSS),
+        "vscode_dark": ("VS Code Dark", VSCODE_DARK_QSS),
+        "light": ("Clean Light", LIGHT_THEME_QSS),
+    }
+
+    @classmethod
+    def get_stylesheet(cls, theme_id: str) -> str:
+        return cls.THEMES.get(theme_id, cls.THEMES["dark"])[1]
+
+    @classmethod
+    def apply(cls, app, theme_id: str) -> None:
+        app.setStyleSheet(cls.get_stylesheet(theme_id))

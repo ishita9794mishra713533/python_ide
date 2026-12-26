@@ -1,2 +1,11 @@
 PySide6>=6.5.0
 PyQt6-QScintilla>=2.14.0
+
+# Optional AI & Integration Plugin SDKs (install only what you use)
+# google-genai>=3.8.0
+# google-antigravity
+# supabase
+# mcp
+# pydantic-ai
+# python-dotenv
+# pytest

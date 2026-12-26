@@ -161,12 +161,73 @@ class EditorManager(QWidget):
         logger.info("Created new file tab: %s", title)
         return editor
 
+    def new_file_with_content(self, title_prefix: str, content: str, ext: str = ".py") -> CodeEditor:
+        """Open a new unsaved tab pre-filled with generated code/content."""
+        editor = CodeEditor(parent=self)
+        title = f"{title_prefix}-{self._untitled_counter}{ext}"
+        self._untitled_counter += 1
+
+        editor.modification_changed.connect(lambda mod, ed=editor: self._on_editor_modified(ed, mod))
+        editor.cursor_position_changed.connect(self.cursor_position_changed.emit)
+        editor.file_saved.connect(lambda path, ed=editor: self._on_editor_saved(ed, path))
+
+        editor.set_text(content, mark_modified=True)
+        index = self.tab_widget.addTab(editor, f"* {title}")
+        self.tab_widget.setTabToolTip(index, title)
+        self.tab_widget.setCurrentIndex(index)
+        self._editors.append(editor)
+
+        self._update_stack_view()
+        editor.setFocus()
+        self.status_message_requested.emit(f"Generated: {title}")
+        return editor
+
+    def open_file_at_line(self, file_path: Path | str, line: int = 1, column: int = 1) -> Optional[CodeEditor]:
+        """Open a file and jump directly to a 1-indexed line and column."""
+        editor = self.open_file(Path(file_path))
+        if editor:
+            editor.goto_line(line, column)
+        return editor
+
+    def get_all_editors(self) -> List[CodeEditor]:
+        """Return list of all open code editors."""
+        return list(self._editors)
+
+    def clear_all_debug_lines(self) -> None:
+        """Clear debug highlight line across all open editors."""
+        for ed in self._editors:
+            ed.set_debug_line(None)
+
+    def new_notebook(self) -> object:
+        """Open a new interactive Jupyter Notebook (.ipynb) tab."""
+        from editor.notebook_editor import NotebookEditorWidget
+
+        nb = NotebookEditorWidget(parent=self)
+        title = f"Notebook-{self._untitled_counter}.ipynb"
+        self._untitled_counter += 1
+        nb.modification_changed.connect(lambda _mod, w=nb: self._update_generic_tab_title(w))
+        nb.file_saved.connect(lambda _p, w=nb: self._update_generic_tab_title(w))
+        index = self.tab_widget.addTab(nb, f"📓 {title}")
+        self.tab_widget.setTabToolTip(index, title)
+        self.tab_widget.setCurrentIndex(index)
+        self._update_stack_view()
+        self.status_message_requested.emit(f"Created notebook: {title}")
+        return nb
+
+    def _update_generic_tab_title(self, widget) -> None:
+        idx = self.tab_widget.indexOf(widget)
+        if idx != -1 and hasattr(widget, "get_file_name"):
+            prefix = "* " if widget.is_modified() else ""
+            self.tab_widget.setTabText(idx, f"📓 {prefix}{widget.get_file_name()}")
+            if getattr(widget, "file_path", None):
+                self.tab_widget.setTabToolTip(idx, str(widget.file_path))
+
     def open_file_dialog(self) -> Optional[CodeEditor]:
         chosen_file, _ = QFileDialog.getOpenFileName(
             self,
             "Open File",
             "",
-            "Python Files (*.py);;All Files (*.*)",
+            "Python & Notebooks (*.py *.ipynb);;Jupyter Notebooks (*.ipynb);;Python Files (*.py);;All Files (*.*)",
         )
         if chosen_file:
             return self.open_file(Path(chosen_file))
@@ -178,6 +239,26 @@ class EditorManager(QWidget):
             logger.warning("Attempted to open non-existent file: %s", p)
             QMessageBox.critical(self, "Error", f"File does not exist:\n{p}")
             return None
+
+        # Jupyter Notebook (.ipynb) opens in interactive cell-based NotebookEditorWidget
+        if p.suffix.lower() == ".ipynb":
+            from editor.notebook_editor import NotebookEditorWidget
+
+            for idx in range(self.tab_widget.count()):
+                w = self.tab_widget.widget(idx)
+                if isinstance(w, NotebookEditorWidget) and w.file_path == p:
+                    self.tab_widget.setCurrentIndex(idx)
+                    return w
+            nb = NotebookEditorWidget(file_path=p, parent=self)
+            nb.modification_changed.connect(lambda _mod, w=nb: self._update_generic_tab_title(w))
+            nb.file_saved.connect(lambda _p, w=nb: self._update_generic_tab_title(w))
+            index = self.tab_widget.addTab(nb, f"📓 {p.name}")
+            self.tab_widget.setTabToolTip(index, str(p))
+            self.tab_widget.setCurrentIndex(index)
+            self._update_stack_view()
+            self.file_opened.emit(p)
+            self.status_message_requested.emit(f"Opened notebook: {p.name}")
+            return nb
 
         existing_editor = self.find_editor_by_path(p)
         if existing_editor:
@@ -248,6 +329,19 @@ class EditorManager(QWidget):
         return console
 
     def save_current_file(self) -> bool:
+        current = self.tab_widget.currentWidget()
+        from editor.notebook_editor import NotebookEditorWidget
+
+        if isinstance(current, NotebookEditorWidget):
+            if not current.file_path:
+                chosen, _ = QFileDialog.getSaveFileName(self, "Save Notebook", "Untitled.ipynb", "Jupyter Notebook (*.ipynb)")
+                if not chosen:
+                    return False
+                if not chosen.endswith(".ipynb"):
+                    chosen += ".ipynb"
+                return current.save_file(chosen)
+            return current.save_file()
+
         editor = self.get_current_editor()
         if not editor:
             return False
