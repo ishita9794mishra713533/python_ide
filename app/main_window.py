@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QMainWindow, QDockWidget, QFileDialog, QMessageBox, QInputDialog,
     QStatusBar, QLabel, QWidget, QVBoxLayout, QTextEdit, QComboBox,
     QPushButton, QHBoxLayout, QTabWidget, QSplitter, QLineEdit,
-    QStackedWidget, QToolButton, QButtonGroup, QCompleter
+    QStackedWidget, QToolButton, QButtonGroup, QCompleter, QMenu
 )
 
 from app.icons import get_icon
@@ -41,6 +41,8 @@ from explorer.file_explorer import FileExplorerWidget
 from editor.editor_manager import EditorManager
 from editor.lsp_client import LSPClient
 from database.sqlite_manager import SQLiteManager
+from database.db_setup_manager import DBSetupManager
+from database.db_setup_templates import DatabaseSetupSpec, get_database_template
 from database.database_explorer import DatabaseExplorer
 from database.sql_console import SQLConsole
 from database.table_viewer import TableViewerDialog
@@ -80,6 +82,9 @@ class MainWindow(QMainWindow):
         self.db_manager = SQLiteManager()
         self.ext_manager = TerminalExtensionManager(self.settings)
         self.process: Optional[QProcess] = None
+        self._active_task_mode: Optional[str] = None  # "run" or "pip_install"
+        self._installing_packages: list[str] = []
+        self._pending_setup_summary: str = ""
         self._find_replace_dialog: Optional[FindReplaceDialog] = None
         self._terminal_cwd: str = str(Path.cwd())
         self._command_history: list[str] = []
@@ -532,7 +537,23 @@ class MainWindow(QMainWindow):
         self.act_debug_current.triggered.connect(self.debug_current_file)
 
         # Database Actions
-        self.act_db_connect = QAction(get_icon("database"), "&Connect Database...", self)
+        self.act_db_setup_sqlalchemy = QAction("SQLAlchemy (SQLite ORM)", self)
+        self.act_db_setup_sqlalchemy.setStatusTip(
+            "Add SQLAlchemy setup code + dummy Student model and auto-install sqlalchemy"
+        )
+        self.act_db_setup_sqlalchemy.triggered.connect(
+            lambda: self._setup_project_database("sqlalchemy")
+        )
+
+        self.act_db_setup_postgresql = QAction("PostgreSQL (SQLAlchemy + psycopg2)", self)
+        self.act_db_setup_postgresql.setStatusTip(
+            "Add PostgreSQL setup code + dummy Student model and auto-install sqlalchemy & psycopg2-binary"
+        )
+        self.act_db_setup_postgresql.triggered.connect(
+            lambda: self._setup_project_database("postgresql")
+        )
+
+        self.act_db_connect = QAction(get_icon("database"), "&Open SQLite Database...", self)
         self.act_db_connect.triggered.connect(self._on_action_connect_db)
 
         self.act_db_new = QAction("&Create New SQLite DB...", self)
@@ -540,6 +561,13 @@ class MainWindow(QMainWindow):
 
         self.act_db_disconnect = QAction("&Disconnect Database", self)
         self.act_db_disconnect.triggered.connect(self._on_action_disconnect_db)
+
+        # Shared dropdown menu for the toolbar "Connect Database" button
+        self.connect_db_menu = QMenu(self)
+        self.connect_db_menu.addAction(self.act_db_setup_sqlalchemy)
+        self.connect_db_menu.addAction(self.act_db_setup_postgresql)
+        self.connect_db_menu.addSeparator()
+        self.connect_db_menu.addAction(self.act_db_connect)
 
         # Help Actions
         self.act_about = QAction("&About SmartIDE", self)
@@ -669,6 +697,10 @@ class MainWindow(QMainWindow):
 
         # Database Menu
         menu_db = mb.addMenu("&Database")
+        menu_setup_db = menu_db.addMenu("&Connect Database")
+        menu_setup_db.addAction(self.act_db_setup_sqlalchemy)
+        menu_setup_db.addAction(self.act_db_setup_postgresql)
+        menu_db.addSeparator()
         menu_db.addAction(self.act_db_connect)
         menu_db.addAction(self.act_db_new)
         menu_db.addAction(self.act_db_disconnect)
@@ -700,7 +732,19 @@ class MainWindow(QMainWindow):
         tb.addAction(self.act_debug_current)
         tb.addAction(self.act_toggle_output)
         tb.addSeparator()
-        tb.addAction(self.act_db_connect)
+
+        # Connect Database button with dropdown menu (SQLAlchemy / PostgreSQL)
+        self.btn_connect_db = QToolButton(self)
+        self.btn_connect_db.setText("Connect Database")
+        self.btn_connect_db.setIcon(get_icon("database"))
+        self.btn_connect_db.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_connect_db.setToolTip(
+            "Setup SQLAlchemy or PostgreSQL in your project's main server file"
+        )
+        self.btn_connect_db.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.btn_connect_db.setMenu(self.connect_db_menu)
+        tb.addWidget(self.btn_connect_db)
+
         tb.addAction(self.act_toggle_ai)
         tb.addSeparator()
         tb.addAction(self.act_toggle_mode)
@@ -1480,6 +1524,14 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Run Error", f"Cannot execute file:\n{str_path}")
             return
 
+        if self._is_process_running() and self._active_task_mode == "pip_install":
+            QMessageBox.information(
+                self,
+                "Installation in Progress",
+                "Please wait for the database package installation to finish before running a script.",
+            )
+            return
+
         parent_dir = str(Path(str_path).parent)
         self._set_terminal_cwd(parent_dir)
 
@@ -1572,6 +1624,14 @@ class MainWindow(QMainWindow):
         elapsed = (time.perf_counter() - self._run_started_at) if self._run_started_at is not None else 0.0
         self.lbl_elapsed.setText(f"{elapsed:.2f}s")
         ok = exit_code == 0 and exit_status == QProcess.ExitStatus.NormalExit
+
+        task_mode = self._active_task_mode
+        installed_pkgs = list(self._installing_packages)
+        setup_summary = self._pending_setup_summary
+        self._active_task_mode = None
+        self._installing_packages = []
+        self._pending_setup_summary = ""
+
         self._append_card_footer(f"done in {elapsed:.2f}s  •  exit {exit_code}", ok=ok)
         self.btn_stop_process.setEnabled(False)
         if ok:
@@ -1580,8 +1640,31 @@ class MainWindow(QMainWindow):
             self._set_status_pill(f"● EXIT {exit_code}", "#450a0a", "#f87171", "#dc2626")
         self.process = None
 
+        if task_mode == "pip_install":
+            pkg_text = ", ".join(installed_pkgs)
+            if ok:
+                self._append_terminal(f"✔ Successfully installed: {pkg_text}\n", "#34d399")
+                self.statusBar().showMessage(f"Installed packages: {pkg_text}", 5000)
+                QMessageBox.information(
+                    self,
+                    "Database Setup Complete",
+                    f"{setup_summary}\n\nAutomatically installed packages:\n{pkg_text}",
+                )
+            else:
+                self._append_terminal(f"✖ Package installation failed for: {pkg_text}\n", "#f87171")
+                QMessageBox.warning(
+                    self,
+                    "Package Installation Failed",
+                    f"{setup_summary}\n\n"
+                    f"Automatic installation failed for: {pkg_text}\n"
+                    f"Check the SmartShell output panel for details.",
+                )
+
     def _stop_running_process(self, silent: bool = False) -> None:
         self._run_timer.stop()
+        self._active_task_mode = None
+        self._installing_packages = []
+        self._pending_setup_summary = ""
         proc = self.process
         self.process = None
         if proc and proc.state() != QProcess.ProcessState.NotRunning:
@@ -1606,6 +1689,155 @@ class MainWindow(QMainWindow):
                 self._append_card_footer("terminated by user (^C)", ok=False)
         else:
             self.btn_stop_process.setEnabled(False)
+
+    # -------------------------------------------------------------------------
+    # Database Auto-Setup (SQLAlchemy / PostgreSQL)
+    # -------------------------------------------------------------------------
+    def _setup_project_database(self, db_key: str) -> None:
+        """Inject DB setup code + dummy model into the main server file and auto-install packages."""
+        if self._is_process_running() and self._active_task_mode == "pip_install":
+            QMessageBox.information(
+                self,
+                "Installation in Progress",
+                "Another package installation is currently running. Please wait for it to finish.",
+            )
+            return
+
+        try:
+            spec: DatabaseSetupSpec = get_database_template(db_key)
+        except KeyError as exc:
+            QMessageBox.critical(self, "Database Setup Error", str(exc))
+            return
+
+        # 1. Determine project folder (use open folder or prompt the user)
+        project_dir = self.file_explorer.get_project_path()
+        if not project_dir:
+            chosen_folder = QFileDialog.getExistingDirectory(
+                self,
+                f"Select Project Folder for {spec.short_label} Setup",
+            )
+            if not chosen_folder:
+                return
+            project_dir = Path(chosen_folder).resolve()
+            self.file_explorer.set_project_path(project_dir)
+            self._on_project_path_changed(str(project_dir))
+            self.settings.set("last_project", str(project_dir))
+
+        # 2. Detect or choose the main server file
+        server_file = self._resolve_target_server_file(project_dir)
+        if not server_file:
+            return
+
+        # 3. If the target file is open with unsaved edits, save it before modifying on disk
+        existing_editor = self.editor_manager.find_editor_by_path(server_file)
+        if existing_editor and existing_editor.is_modified():
+            reply = QMessageBox.question(
+                self,
+                "Unsaved Changes",
+                f"'{server_file.name}' has unsaved changes.\n"
+                f"Save it before adding {spec.short_label} setup code?",
+                QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Save,
+            )
+            if reply != QMessageBox.StandardButton.Save:
+                return
+            if not existing_editor.save_file():
+                return
+
+        # 4. Inject database setup code + dummy Student model
+        success, _status, message = DBSetupManager.inject_setup_code(
+            server_file, spec, create_if_missing=True
+        )
+        if not success:
+            QMessageBox.critical(self, "Database Setup Error", message)
+            return
+
+        # 5. Refresh explorer and open/reload the server file so user sees the code immediately
+        self.file_explorer.refresh()
+        self._reload_or_open_editor_file(server_file)
+        self.lbl_db_status.setText(f"DB Setup: {spec.short_label}")
+        self.statusBar().showMessage(message, 5000)
+
+        # 6. Auto-install any missing packages without requiring manual commands
+        missing_packages = DBSetupManager.get_missing_packages(spec.packages)
+        if missing_packages:
+            self._install_packages_async(missing_packages, message, str(project_dir))
+        else:
+            already_installed = ", ".join(spec.packages)
+            self._open_terminal_panel()
+            self._append_card_header(f"{spec.display_name}")
+            self._append_terminal(f"{message}\n", "#34d399")
+            self._append_terminal(
+                f"Required packages already installed: {already_installed}\n", "#38bdf8"
+            )
+            self._append_card_footer("setup complete", ok=True)
+            QMessageBox.information(
+                self,
+                "Database Setup Complete",
+                f"{message}\n\nRequired packages already installed:\n{already_installed}",
+            )
+
+    def _resolve_target_server_file(self, project_dir: Path) -> Optional[Path]:
+        """Find the main server file in project_dir or ask user to create/select one."""
+        detected = DBSetupManager.detect_main_server_file(project_dir)
+        if detected is not None:
+            return detected
+
+        default_file = project_dir / "app.py"
+        msg_box = QMessageBox(self)
+        msg_box.setWindowTitle("Main Server File Not Found")
+        msg_box.setIcon(QMessageBox.Icon.Question)
+        msg_box.setText(
+            f"No main server file (app.py, main.py, server.py, etc.) was found in:\n{project_dir}"
+        )
+        msg_box.setInformativeText("Would you like to create 'app.py' or choose an existing file?")
+        btn_create = msg_box.addButton("Create app.py", QMessageBox.ButtonRole.AcceptRole)
+        btn_browse = msg_box.addButton("Choose File...", QMessageBox.ButtonRole.ActionRole)
+        msg_box.addButton(QMessageBox.StandardButton.Cancel)
+        msg_box.exec()
+
+        clicked = msg_box.clickedButton()
+        if clicked == btn_create:
+            return default_file
+        if clicked == btn_browse:
+            selected, _ = QFileDialog.getOpenFileName(
+                self,
+                "Select Main Server Python File",
+                str(project_dir),
+                "Python Files (*.py);;All Files (*.*)",
+            )
+            return Path(selected).resolve() if selected else None
+        return None
+
+    def _reload_or_open_editor_file(self, file_path: Path) -> None:
+        """Open file_path in editor or reload it if it is already open."""
+        existing_editor = self.editor_manager.find_editor_by_path(file_path)
+        if existing_editor:
+            existing_editor.load_file(file_path)
+            idx = self.editor_manager.tab_widget.indexOf(existing_editor)
+            if idx != -1:
+                self.editor_manager.tab_widget.setCurrentIndex(idx)
+            existing_editor.setFocus()
+        else:
+            self.editor_manager.open_file(file_path)
+
+    def _install_packages_async(
+        self, packages: list[str], setup_summary: str, cwd: str
+    ) -> None:
+        """Install required packages via pip using SmartShell's QProcess runner."""
+        pkg_text = ", ".join(packages)
+        self._open_terminal_panel()
+        self._append_card_header(f"Auto-install: {pkg_text}")
+        self._append_terminal(f"{setup_summary}\n", "#34d399")
+        self._append_terminal(
+            f"Command: {sys.executable} -m pip install {' '.join(packages)}\n", "#94a3b8"
+        )
+        self.statusBar().showMessage(f"Installing {pkg_text}...")
+
+        self._active_task_mode = "pip_install"
+        self._installing_packages = list(packages)
+        self._pending_setup_summary = setup_summary
+        self._start_process(sys.executable, DBSetupManager.build_pip_install_args(packages), cwd)
 
     # -------------------------------------------------------------------------
     # Database Actions
